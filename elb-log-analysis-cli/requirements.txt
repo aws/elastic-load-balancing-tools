@@ -1,0 +1,5 @@
+# Runtime dependencies for ELB Log Analysis (exact versions, tested together)
+boto3==1.43.6
+botocore==1.43.6
+pandas==3.0.3
+tabulate==0.10.0

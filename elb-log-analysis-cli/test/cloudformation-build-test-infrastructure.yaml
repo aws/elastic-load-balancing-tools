@@ -1,0 +1,961 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# WARNING - TEST USE ONLY. This stack creates internet-facing load balancers whose
+# security group allows ports 80 and 443 from anywhere (0.0.0.0/0, plus ::/0 when
+# DeployIPv6=true). They serve a static demo page and hold no data, but they are
+# publicly reachable for as long as the stack exists. Deploy in a non-production
+# account and delete the stack as soon as you have collected the logs you need.
+Description: >
+  ELB Log Analysis - TEST-ONLY demo logging stack. WARNING: creates internet-facing
+  load balancers open on ports 80/443 to anyone; deploy in a non-production account
+  and delete the stack after use.
+  Deploys CLB, ALB, and/or NLB (selectable via DeployCLB/DeployALB/DeployNLB) into a
+  single shared VPC, each with ALL of its logging types and destinations enabled:
+    - CLB access logs to S3.
+    - ALB access, connection, and health check logs to S3 AND to CloudWatch Logs
+      (plain + json) via the vended logs delivery model.
+    - NLB access logs to S3 AND to CloudWatch Logs (plain + json).
+  Shared resources: one target EC2 instance, one traffic generator, one S3 log bucket,
+  and a Private CA + ACM certificate (only when ALB or NLB is deployed).
+  DeployIPv6=true adds IPv6 (ALB IPv6-only for clients, NLB dualstack); default IPv4-only.
+  COST NOTE: When ALB or NLB is enabled a Private CA is created (~$0.55/hr, ~$400/mo
+  while active). With all toggles false only the shared VPC networking is created.
+
+Parameters:
+  DeployCLB:
+    Type: String
+    Description: Deploy a Classic Load Balancer with S3 access logging
+    AllowedValues: ['true', 'false']
+    Default: 'true'
+  ClbEmitInterval:
+    Type: Number
+    Description: >
+      CLB access-log emit interval in minutes (CLB only). AWS supports 5 or 60.
+      Use 60 to exercise the downloader's 60-minute file-span selection.
+    AllowedValues: [5, 60]
+    Default: 5
+  DeployALB:
+    Type: String
+    Description: Deploy an Application Load Balancer with S3 + CloudWatch logging
+    AllowedValues: ['true', 'false']
+    Default: 'true'
+  DeployNLB:
+    Type: String
+    Description: Deploy a Network Load Balancer with S3 + CloudWatch logging
+    AllowedValues: ['true', 'false']
+    Default: 'true'
+  DeployIPv6:
+    Type: String
+    Description: >
+      Add IPv6 to the VPC and subnets, make the ALB dualstack-without-public-ipv4
+      (clients reach it over IPv6 only) and the NLB dualstack, and have the traffic
+      generator send IPv6 requests. When 'false' the stack is IPv4-only and unchanged.
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+  VpcCidr:
+    Type: String
+    Description: CIDR block for the VPC
+    Default: 10.0.0.0/16
+  Subnet1Cidr:
+    Type: String
+    Description: CIDR block for the first public subnet
+    Default: 10.0.1.0/24
+  Subnet2Cidr:
+    Type: String
+    Description: CIDR block for the second public subnet
+    Default: 10.0.2.0/24
+
+Conditions:
+  DeployCLB: !Equals [!Ref DeployCLB, 'true']
+  DeployALB: !Equals [!Ref DeployALB, 'true']
+  DeployNLB: !Equals [!Ref DeployNLB, 'true']
+  AnyDeployed: !Or
+    - !Condition DeployCLB
+    - !Condition DeployALB
+    - !Condition DeployNLB
+  NeedTLS: !Or
+    - !Condition DeployALB
+    - !Condition DeployNLB
+  # Dual-stack toggle. Combined conditions gate the IPv6 traffic-generator endpoints
+  # so their !GetAtt on a load balancer is only evaluated when that LB is deployed.
+  UseIPv6: !Equals [!Ref DeployIPv6, 'true']
+  UseIPv6AndALB: !And
+    - !Condition UseIPv6
+    - !Condition DeployALB
+  UseIPv6AndNLB: !And
+    - !Condition UseIPv6
+    - !Condition DeployNLB
+  # IPv4 ALB endpoints only when IPv6 mode is off (ALB has no public IPv4 in IPv6 mode).
+  UseIPv4AndALB: !And
+    - !Not [!Condition UseIPv6]
+    - !Condition DeployALB
+
+Resources:
+  # ================================================================
+  # SHARED NETWORKING (always created)
+  # ================================================================
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+
+  # Amazon-provided /56 IPv6 block for the VPC (dual-stack only).
+  VPCCidrBlock:
+    Condition: UseIPv6
+    Type: AWS::EC2::VPCCidrBlock
+    Properties:
+      VpcId: !Ref VPC
+      AmazonProvidedIpv6CidrBlock: true
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref Subnet1Cidr
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      # Dual-stack only: carve a /64 out of the VPC's Amazon-provided /56.
+      Ipv6CidrBlock: !If
+        - UseIPv6
+        - !Select [0, !Cidr [!Select [0, !GetAtt VPC.Ipv6CidrBlocks], 256, 64]]
+        - !Ref AWS::NoValue
+      AssignIpv6AddressOnCreation: !If [UseIPv6, true, !Ref AWS::NoValue]
+      # DependsOn cannot be conditional and cannot target a resource whose condition
+      # is false, so we order this subnet after VPCCidrBlock via an implicit property
+      # reference. The !Ref VPCCidrBlock is only evaluated (and only creates the
+      # dependency) when UseIPv6 is true; otherwise NoValue drops the tag entirely and
+      # the IPv4-only subnet is unchanged.
+      Tags: !If
+        - UseIPv6
+        - - Key: Ipv6BlockDependency
+            Value: !Ref VPCCidrBlock
+        - !Ref AWS::NoValue
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref Subnet2Cidr
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      # Dual-stack only: second /64 from the same VPC /56.
+      Ipv6CidrBlock: !If
+        - UseIPv6
+        - !Select [1, !Cidr [!Select [0, !GetAtt VPC.Ipv6CidrBlocks], 256, 64]]
+        - !Ref AWS::NoValue
+      AssignIpv6AddressOnCreation: !If [UseIPv6, true, !Ref AWS::NoValue]
+      # See PublicSubnet1: implicit ordering dependency on VPCCidrBlock, IPv6 only.
+      Tags: !If
+        - UseIPv6
+        - - Key: Ipv6BlockDependency
+            Value: !Ref VPCCidrBlock
+        - !Ref AWS::NoValue
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+  PublicRoute:
+    DependsOn: VPCGatewayAttachment
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  # Dual-stack only: ::/0 to the same internet gateway in the same route table.
+  PublicRouteIPv6:
+    Condition: UseIPv6
+    DependsOn: VPCGatewayAttachment
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationIpv6CidrBlock: ::/0
+      GatewayId: !Ref InternetGateway
+
+  Subnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  Subnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  # --- Security Groups (superset ingress) ---
+  # Open to the internet on purpose: the traffic generator calls the load balancers'
+  # public DNS names, so its requests arrive from its public IP through the internet
+  # gateway, and a security-group or VPC-CIDR source rule would not match them.
+  # See the WARNING at the top of this template.
+  LBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow inbound HTTP and HTTPS to load balancers
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        # Dual-stack only: mirror the two IPv4 ingress rules above for IPv6.
+        # No new ports are opened; NoValue removes them on the IPv4-only path.
+        - !If
+          - UseIPv6
+          - IpProtocol: tcp
+            FromPort: 80
+            ToPort: 80
+            CidrIpv6: ::/0
+          - !Ref AWS::NoValue
+        - !If
+          - UseIPv6
+          - IpProtocol: tcp
+            FromPort: 443
+            ToPort: 443
+            CidrIpv6: ::/0
+          - !Ref AWS::NoValue
+
+  InstanceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP from load balancers and from within the VPC
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref LBSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref VpcCidr
+      # Dual-stack only: the traffic generator initiates outbound IPv6, but a security
+      # group's implicit default egress is IPv4 (0.0.0.0/0) only. Declaring egress
+      # replaces that default, so we re-state all-IPv4-out (unchanged behaviour) and
+      # add all-IPv6-out. NoValue restores the implicit IPv4-only default when off.
+      SecurityGroupEgress: !If
+        - UseIPv6
+        - - IpProtocol: '-1'
+            CidrIp: 0.0.0.0/0
+          - IpProtocol: '-1'
+            CidrIpv6: ::/0
+        - !Ref AWS::NoValue
+
+  # ================================================================
+  # SHARED TARGET + TRAFFIC GENERATOR (Condition: AnyDeployed)
+  # ================================================================
+  WebInstance:
+    Condition: AnyDeployed
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      InstanceType: t3.micro
+      SubnetId: !Ref PublicSubnet1
+      SecurityGroupIds:
+        - !Ref InstanceSecurityGroup
+      MetadataOptions:
+        HttpTokens: required
+        HttpEndpoint: enabled
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          # Retry httpd install: AL2023 dnf mirrors intermittently fail, and a
+          # silent install failure would leave the target serving nothing.
+          for i in 1 2 3 4 5; do
+            dnf install -y httpd && break
+            echo "httpd install attempt $i failed; retrying in 15s" >&2
+            sleep 15
+          done
+          mkdir -p /var/www/html
+          echo '<html><body><h1>ELB demo logging target</h1><p>OK</p></body></html>' > /var/www/html/index.html
+          systemctl enable --now httpd
+
+  TrafficGenerator:
+    Condition: AnyDeployed
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      InstanceType: t3.micro
+      SubnetId: !Ref PublicSubnet1
+      SecurityGroupIds:
+        - !Ref InstanceSecurityGroup
+      # Dual-stack only: give the generator an IPv6 address so it can source IPv6
+      # requests. The target WebInstance stays IPv4-only (targets remain IPv4).
+      Ipv6AddressCount: !If [UseIPv6, 1, !Ref AWS::NoValue]
+      MetadataOptions:
+        HttpTokens: required
+        HttpEndpoint: enabled
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            ENDPOINTS="${ClbEp} ${AlbHttpEp} ${AlbHttpsEp} ${NlbEp}"
+            ENDPOINTS6="${AlbHttp6Ep} ${AlbHttps6Ep} ${Nlb6Ep}"
+            (
+            while true; do
+              for ep in $ENDPOINTS; do
+                [ -n "$ep" ] && curl ${Curl4Flag} -sk --max-time 5 "$ep" >/dev/null 2>&1
+              done
+              for ep in $ENDPOINTS6; do
+                [ -n "$ep" ] && curl -6 -sk --max-time 5 "$ep" >/dev/null 2>&1
+              done
+              sleep 1
+            done
+            ) &
+          - # In IPv6 mode the generator is dual-stack and plain curl prefers IPv6, so force
+            # -4 on the IPv4 endpoints to keep IPv4 clients in the logs. Empty otherwise, so
+            # the IPv4-only script behaves as before.
+            Curl4Flag: !If [UseIPv6, '-4', '']
+            ClbEp: !If [DeployCLB, !Sub 'http://${ClbLoadBalancer.DNSName}/', '']
+            # In IPv6 mode the ALB has no A record, so IPv4 curls to it are skipped.
+            AlbHttpEp: !If [UseIPv4AndALB, !Sub 'http://${AlbLoadBalancer.DNSName}/', '']
+            AlbHttpsEp: !If [UseIPv4AndALB, !Sub 'https://${AlbLoadBalancer.DNSName}/', '']
+            NlbEp: !If [DeployNLB, !Sub 'https://${NlbLoadBalancer.DNSName}:443/', '']
+            AlbHttp6Ep: !If [UseIPv6AndALB, !Sub 'http://${AlbLoadBalancer.DNSName}/', '']
+            AlbHttps6Ep: !If [UseIPv6AndALB, !Sub 'https://${AlbLoadBalancer.DNSName}/', '']
+            Nlb6Ep: !If [UseIPv6AndNLB, !Sub 'https://${NlbLoadBalancer.DNSName}:443/', '']
+
+  # ================================================================
+  # SHARED S3 LOG BUCKET (Condition: AnyDeployed)
+  # ================================================================
+  LogBucket:
+    Condition: AnyDeployed
+    Type: AWS::S3::Bucket
+
+  # Log group for the bucket-emptying Lambda, declared here so the stack deletes it.
+  # Without it, Lambda creates /aws/lambda/<function> itself on first run and the
+  # group is left behind after every stack delete.
+  EmptyBucketLogGroup:
+    Condition: AnyDeployed
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 1
+
+  EmptyBucketRole:
+    Condition: AnyDeployed
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EmptyBucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Write to the stack's own log group only. No logs:CreateLogGroup, so a
+              # late log write during stack deletion cannot recreate the group.
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt EmptyBucketLogGroup.Arn
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:ListBucketVersions
+                Resource:
+                  - !GetAtt LogBucket.Arn
+                  - !Sub '${LogBucket.Arn}/*'
+
+  EmptyBucketFunction:
+    Condition: AnyDeployed
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 300
+      Role: !GetAtt EmptyBucketRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref EmptyBucketLogGroup
+      Code:
+        ZipFile: |
+          import boto3, time
+          import cfnresponse
+          def handler(event, context):
+              if event['RequestType'] != 'Delete':
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                  return
+              try:
+                  bucket = event['ResourceProperties']['Bucket']
+                  b = boto3.resource('s3').Bucket(bucket)
+                  # ELB access-log delivery to S3 is buffered (~5 min) and can flush
+                  # AFTER the load balancer is deleted, re-populating the bucket. Empty
+                  # and re-check in a bounded loop until it stays empty across two
+                  # consecutive checks (or ~150s, safely within Timeout: 300).
+                  clean_checks = 0
+                  for _ in range(12):            # up to ~150s, within Timeout 300
+                      b.objects.all().delete()
+                      b.object_versions.all().delete()
+                      time.sleep(12)
+                      remaining = sum(1 for _ in b.objects.limit(1))
+                      clean_checks = clean_checks + 1 if remaining == 0 else 0
+                      if clean_checks >= 2:
+                          break
+                  b.objects.all().delete()
+                  b.object_versions.all().delete()
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+              except Exception as e:
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {'Error': str(e)})
+
+  EmptyBucketOnDelete:
+    Condition: AnyDeployed
+    Type: Custom::EmptyBucket
+    Properties:
+      ServiceToken: !GetAtt EmptyBucketFunction.Arn
+      Bucket: !Ref LogBucket
+
+  LogBucketPolicy:
+    Condition: AnyDeployed
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref LogBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # CLB and ALB access/health check logs
+          - Effect: Allow
+            Principal:
+              Service: logdelivery.elasticloadbalancing.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${LogBucket.Arn}/*'
+          # NLB access logs and ALB connection logs
+          - Effect: Allow
+            Principal:
+              Service: delivery.logs.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${LogBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+          - Effect: Allow
+            Principal:
+              Service: delivery.logs.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt LogBucket.Arn
+
+  # ================================================================
+  # SHARED PRIVATE CA + CERT (Condition: NeedTLS)
+  # ================================================================
+  PrivateCA:
+    Condition: NeedTLS
+    Type: AWS::ACMPCA::CertificateAuthority
+    Properties:
+      Type: ROOT
+      Subject:
+        CommonName: LBCA
+      KeyAlgorithm: RSA_2048
+      SigningAlgorithm: SHA256WITHRSA
+
+  PrivateCACertificate:
+    Condition: NeedTLS
+    Type: AWS::ACMPCA::Certificate
+    Properties:
+      CertificateAuthorityArn: !GetAtt PrivateCA.Arn
+      SigningAlgorithm: SHA256WITHRSA
+      CertificateSigningRequest: !GetAtt PrivateCA.CertificateSigningRequest
+      TemplateArn: 'arn:aws:acm-pca:::template/RootCACertificate/V1'
+      Validity:
+        Type: YEARS
+        Value: 5
+
+  PrivateCAActivation:
+    Condition: NeedTLS
+    Type: AWS::ACMPCA::CertificateAuthorityActivation
+    Properties:
+      CertificateAuthorityArn: !GetAtt PrivateCA.Arn
+      Certificate: !GetAtt PrivateCACertificate.Certificate
+
+  LBCertificate:
+    Condition: NeedTLS
+    DependsOn: PrivateCAActivation
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: 'elb-demo.internal'
+      CertificateAuthorityArn: !GetAtt PrivateCA.Arn
+      KeyAlgorithm: RSA_2048
+      SubjectAlternativeNames:
+        - '*.elb-demo.internal'
+
+  # ================================================================
+  # CLB (Condition: DeployCLB) - S3 access logging
+  # A Classic Load Balancer cannot be dual-stack inside a VPC, so it stays IPv4-only
+  # regardless of DeployIPv6.
+  # ================================================================
+  ClbLoadBalancer:
+    Condition: DeployCLB
+    DependsOn:
+      - LogBucketPolicy
+      - EmptyBucketOnDelete
+    Type: AWS::ElasticLoadBalancing::LoadBalancer
+    Properties:
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      SecurityGroups:
+        - !Ref LBSecurityGroup
+      Listeners:
+        - LoadBalancerPort: 80
+          InstancePort: 80
+          Protocol: HTTP
+      Instances:
+        - !Ref WebInstance
+      AccessLoggingPolicy:
+        Enabled: true
+        S3BucketName: !Ref LogBucket
+        S3BucketPrefix: classic
+        EmitInterval: !Ref ClbEmitInterval
+
+  # ================================================================
+  # ALB (Condition: DeployALB) - S3 + CloudWatch (plain + json)
+  # ================================================================
+  AlbLoadBalancer:
+    Condition: DeployALB
+    DependsOn:
+      - LogBucketPolicy
+      - EmptyBucketOnDelete
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      # dualstack-without-public-ipv4 when DeployIPv6=true: the DNS name has only an
+      # AAAA record, so every client connects over IPv6. This is the closest ALB gets to
+      # IPv6-only - nodes keep private IPv4 to reach targets, and it requires an
+      # internet-facing ALB (the default Scheme here). ipv4 (the default) otherwise.
+      IpAddressType: !If [UseIPv6, dualstack-without-public-ipv4, ipv4]
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      SecurityGroups:
+        - !Ref LBSecurityGroup
+      LoadBalancerAttributes:
+        - Key: access_logs.s3.enabled
+          Value: 'true'
+        - Key: access_logs.s3.bucket
+          Value: !Ref LogBucket
+        - Key: connection_logs.s3.enabled
+          Value: 'true'
+        - Key: connection_logs.s3.bucket
+          Value: !Ref LogBucket
+        - Key: health_check_logs.s3.enabled
+          Value: 'true'
+        - Key: health_check_logs.s3.bucket
+          Value: !Ref LogBucket
+
+  AlbTargetGroup:
+    Condition: DeployALB
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      VpcId: !Ref VPC
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 15
+      Targets:
+        - Id: !Ref WebInstance
+
+  AlbListenerHTTP:
+    Condition: DeployALB
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref AlbLoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref AlbTargetGroup
+
+  AlbListenerHTTPS:
+    Condition: DeployALB
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref AlbLoadBalancer
+      Protocol: HTTPS
+      Port: 443
+      Certificates:
+        - CertificateArn: !Ref LBCertificate
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref AlbTargetGroup
+
+  # --- ALB CloudWatch Log Groups (plain) ---
+  AlbAccessLogGroup:
+    Condition: DeployALB
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/vendedlogs/alb/${AWS::StackName}/access-logs'
+      RetentionInDays: 7
+
+  AlbConnectionLogGroup:
+    Condition: DeployALB
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/vendedlogs/alb/${AWS::StackName}/connection-logs'
+      RetentionInDays: 7
+
+  AlbHealthCheckLogGroup:
+    Condition: DeployALB
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/vendedlogs/alb/${AWS::StackName}/health-check-logs'
+      RetentionInDays: 7
+
+  # --- ALB CloudWatch Log Groups (json) ---
+  AlbAccessLogGroupJson:
+    Condition: DeployALB
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/vendedlogs/alb/${AWS::StackName}/access-logs-json'
+      RetentionInDays: 7
+
+  AlbConnectionLogGroupJson:
+    Condition: DeployALB
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/vendedlogs/alb/${AWS::StackName}/connection-logs-json'
+      RetentionInDays: 7
+
+  AlbHealthCheckLogGroupJson:
+    Condition: DeployALB
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/vendedlogs/alb/${AWS::StackName}/health-check-logs-json'
+      RetentionInDays: 7
+
+  # --- ALB Delivery - Access Logs ---
+  AlbAccessLogDeliverySource:
+    Condition: DeployALB
+    Type: AWS::Logs::DeliverySource
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb-access-logs'
+      LogType: ALB_ACCESS_LOGS
+      ResourceArn: !Ref AlbLoadBalancer
+
+  AlbAccessLogDeliveryDestination:
+    Condition: DeployALB
+    Type: AWS::Logs::DeliveryDestination
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb-access-cw'
+      DestinationResourceArn: !GetAtt AlbAccessLogGroup.Arn
+      OutputFormat: plain
+
+  AlbAccessLogDelivery:
+    Condition: DeployALB
+    DependsOn:
+      - AlbAccessLogDeliverySource
+    Type: AWS::Logs::Delivery
+    Properties:
+      DeliverySourceName: !Sub '${AWS::StackName}-alb-access-logs'
+      DeliveryDestinationArn: !GetAtt AlbAccessLogDeliveryDestination.Arn
+
+  AlbAccessLogDeliveryDestinationJson:
+    Condition: DeployALB
+    Type: AWS::Logs::DeliveryDestination
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb-access-cw-json'
+      DestinationResourceArn: !GetAtt AlbAccessLogGroupJson.Arn
+      OutputFormat: json
+
+  AlbAccessLogDeliveryJson:
+    Condition: DeployALB
+    DependsOn:
+      - AlbAccessLogDeliverySource
+    Type: AWS::Logs::Delivery
+    Properties:
+      DeliverySourceName: !Sub '${AWS::StackName}-alb-access-logs'
+      DeliveryDestinationArn: !GetAtt AlbAccessLogDeliveryDestinationJson.Arn
+
+  # --- ALB Delivery - Connection Logs ---
+  AlbConnectionLogDeliverySource:
+    Condition: DeployALB
+    Type: AWS::Logs::DeliverySource
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb-connection-logs'
+      LogType: ALB_CONNECTION_LOGS
+      ResourceArn: !Ref AlbLoadBalancer
+
+  AlbConnectionLogDeliveryDestination:
+    Condition: DeployALB
+    Type: AWS::Logs::DeliveryDestination
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb-connection-cw'
+      DestinationResourceArn: !GetAtt AlbConnectionLogGroup.Arn
+      OutputFormat: plain
+
+  AlbConnectionLogDelivery:
+    Condition: DeployALB
+    DependsOn:
+      - AlbConnectionLogDeliverySource
+    Type: AWS::Logs::Delivery
+    Properties:
+      DeliverySourceName: !Sub '${AWS::StackName}-alb-connection-logs'
+      DeliveryDestinationArn: !GetAtt AlbConnectionLogDeliveryDestination.Arn
+
+  AlbConnectionLogDeliveryDestinationJson:
+    Condition: DeployALB
+    Type: AWS::Logs::DeliveryDestination
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb-connection-cw-json'
+      DestinationResourceArn: !GetAtt AlbConnectionLogGroupJson.Arn
+      OutputFormat: json
+
+  AlbConnectionLogDeliveryJson:
+    Condition: DeployALB
+    DependsOn:
+      - AlbConnectionLogDeliverySource
+    Type: AWS::Logs::Delivery
+    Properties:
+      DeliverySourceName: !Sub '${AWS::StackName}-alb-connection-logs'
+      DeliveryDestinationArn: !GetAtt AlbConnectionLogDeliveryDestinationJson.Arn
+
+  # --- ALB Delivery - Health Check Logs ---
+  AlbHealthCheckLogDeliverySource:
+    Condition: DeployALB
+    Type: AWS::Logs::DeliverySource
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb-health-check-logs'
+      LogType: ALB_HEALTH_CHECK_LOGS
+      ResourceArn: !Ref AlbLoadBalancer
+
+  AlbHealthCheckLogDeliveryDestination:
+    Condition: DeployALB
+    Type: AWS::Logs::DeliveryDestination
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb-health-check-cw'
+      DestinationResourceArn: !GetAtt AlbHealthCheckLogGroup.Arn
+      OutputFormat: plain
+
+  AlbHealthCheckLogDelivery:
+    Condition: DeployALB
+    DependsOn:
+      - AlbHealthCheckLogDeliverySource
+    Type: AWS::Logs::Delivery
+    Properties:
+      DeliverySourceName: !Sub '${AWS::StackName}-alb-health-check-logs'
+      DeliveryDestinationArn: !GetAtt AlbHealthCheckLogDeliveryDestination.Arn
+
+  AlbHealthCheckLogDeliveryDestinationJson:
+    Condition: DeployALB
+    Type: AWS::Logs::DeliveryDestination
+    Properties:
+      Name: !Sub '${AWS::StackName}-alb-health-check-cw-json'
+      DestinationResourceArn: !GetAtt AlbHealthCheckLogGroupJson.Arn
+      OutputFormat: json
+
+  AlbHealthCheckLogDeliveryJson:
+    Condition: DeployALB
+    DependsOn:
+      - AlbHealthCheckLogDeliverySource
+    Type: AWS::Logs::Delivery
+    Properties:
+      DeliverySourceName: !Sub '${AWS::StackName}-alb-health-check-logs'
+      DeliveryDestinationArn: !GetAtt AlbHealthCheckLogDeliveryDestinationJson.Arn
+
+  # ================================================================
+  # NLB (Condition: DeployNLB) - S3 + CloudWatch (plain + json)
+  # ================================================================
+  NlbLoadBalancer:
+    Condition: DeployNLB
+    DependsOn:
+      - LogBucketPolicy
+      - EmptyBucketOnDelete
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: network
+      # dualstack when DeployIPv6=true; ipv4 (the default) otherwise. The TLS listener
+      # and target group need no change - instance targets stay IPv4.
+      IpAddressType: !If [UseIPv6, dualstack, ipv4]
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      SecurityGroups:
+        - !Ref LBSecurityGroup
+      LoadBalancerAttributes:
+        - Key: access_logs.s3.enabled
+          Value: 'true'
+        - Key: access_logs.s3.bucket
+          Value: !Ref LogBucket
+
+  NlbTargetGroup:
+    Condition: DeployNLB
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Protocol: TCP
+      Port: 80
+      TargetType: instance
+      VpcId: !Ref VPC
+      Targets:
+        - Id: !Ref WebInstance
+
+  NlbListener:
+    Condition: DeployNLB
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref NlbLoadBalancer
+      Protocol: TLS
+      Port: 443
+      Certificates:
+        - CertificateArn: !Ref LBCertificate
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref NlbTargetGroup
+
+  # --- NLB CloudWatch Log Groups ---
+  NlbAccessLogGroupPlain:
+    Condition: DeployNLB
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/vendedlogs/nlb/${AWS::StackName}/plain'
+      RetentionInDays: 7
+
+  NlbAccessLogGroupJson:
+    Condition: DeployNLB
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/vendedlogs/nlb/${AWS::StackName}/json'
+      RetentionInDays: 7
+
+  # --- NLB Delivery ---
+  NlbDeliverySource:
+    Condition: DeployNLB
+    Type: AWS::Logs::DeliverySource
+    Properties:
+      Name: !Sub '${AWS::StackName}-nlb-access-logs'
+      LogType: NLB_ACCESS_LOGS
+      ResourceArn: !Ref NlbLoadBalancer
+
+  NlbDeliveryDestinationPlain:
+    Condition: DeployNLB
+    Type: AWS::Logs::DeliveryDestination
+    Properties:
+      Name: !Sub '${AWS::StackName}-nlb-cw-plain'
+      DestinationResourceArn: !GetAtt NlbAccessLogGroupPlain.Arn
+      OutputFormat: plain
+
+  NlbDeliveryDestinationJson:
+    Condition: DeployNLB
+    Type: AWS::Logs::DeliveryDestination
+    Properties:
+      Name: !Sub '${AWS::StackName}-nlb-cw-json'
+      DestinationResourceArn: !GetAtt NlbAccessLogGroupJson.Arn
+      OutputFormat: json
+
+  NlbDeliveryPlain:
+    Condition: DeployNLB
+    DependsOn:
+      - NlbDeliverySource
+    Type: AWS::Logs::Delivery
+    Properties:
+      DeliverySourceName: !Sub '${AWS::StackName}-nlb-access-logs'
+      DeliveryDestinationArn: !GetAtt NlbDeliveryDestinationPlain.Arn
+
+  NlbDeliveryJson:
+    Condition: DeployNLB
+    DependsOn:
+      - NlbDeliverySource
+    Type: AWS::Logs::Delivery
+    Properties:
+      DeliverySourceName: !Sub '${AWS::StackName}-nlb-access-logs'
+      DeliveryDestinationArn: !GetAtt NlbDeliveryDestinationJson.Arn
+
+Outputs:
+  CostNote:
+    Condition: NeedTLS
+    Description: Private CA cost while ALB/NLB deployed
+    Value: 'A Private CA is active (~$0.55/hr, ~$400/mo). Delete the stack when finished testing.'
+  IPv6TestNote:
+    Condition: UseIPv6
+    Description: What to inspect once IPv6 logs arrive
+    Value: >-
+      IPv6 mode is on (ALB dualstack-without-public-ipv4, NLB dualstack): check whether
+      S3 ALB log file names ever contain an IPv6 node IP (expected: no), and capture the exact IPv6 client:port format in the ALB
+      access client:port, ALB connection client_ip, and NLB access client:port fields.
+  LogBucketName:
+    Condition: AnyDeployed
+    Value: !Ref LogBucket
+  ClbName:
+    Condition: DeployCLB
+    Value: !Ref ClbLoadBalancer
+  AlbArn:
+    Condition: DeployALB
+    Value: !Ref AlbLoadBalancer
+  AlbDnsName:
+    Condition: DeployALB
+    Value: !GetAtt AlbLoadBalancer.DNSName
+  AlbAccessLogGroup:
+    Condition: DeployALB
+    Value: !Sub '/aws/vendedlogs/alb/${AWS::StackName}/access-logs'
+  AlbConnectionLogGroup:
+    Condition: DeployALB
+    Value: !Sub '/aws/vendedlogs/alb/${AWS::StackName}/connection-logs'
+  AlbHealthCheckLogGroup:
+    Condition: DeployALB
+    Value: !Sub '/aws/vendedlogs/alb/${AWS::StackName}/health-check-logs'
+  AlbAccessLogDeliveryId:
+    Condition: DeployALB
+    Value: !GetAtt AlbAccessLogDelivery.DeliveryId
+  AlbConnectionLogDeliveryId:
+    Condition: DeployALB
+    Value: !GetAtt AlbConnectionLogDelivery.DeliveryId
+  AlbHealthCheckLogDeliveryId:
+    Condition: DeployALB
+    Value: !GetAtt AlbHealthCheckLogDelivery.DeliveryId
+  AlbAccessLogGroupJson:
+    Condition: DeployALB
+    Value: !Sub '/aws/vendedlogs/alb/${AWS::StackName}/access-logs-json'
+  AlbConnectionLogGroupJson:
+    Condition: DeployALB
+    Value: !Sub '/aws/vendedlogs/alb/${AWS::StackName}/connection-logs-json'
+  AlbHealthCheckLogGroupJson:
+    Condition: DeployALB
+    Value: !Sub '/aws/vendedlogs/alb/${AWS::StackName}/health-check-logs-json'
+  AlbAccessLogDeliveryIdJson:
+    Condition: DeployALB
+    Value: !GetAtt AlbAccessLogDeliveryJson.DeliveryId
+  AlbConnectionLogDeliveryIdJson:
+    Condition: DeployALB
+    Value: !GetAtt AlbConnectionLogDeliveryJson.DeliveryId
+  AlbHealthCheckLogDeliveryIdJson:
+    Condition: DeployALB
+    Value: !GetAtt AlbHealthCheckLogDeliveryJson.DeliveryId
+  NlbArn:
+    Condition: DeployNLB
+    Value: !Ref NlbLoadBalancer
+  NlbDnsName:
+    Condition: DeployNLB
+    Value: !GetAtt NlbLoadBalancer.DNSName
+  NlbLogGroupPlain:
+    Condition: DeployNLB
+    Value: !Sub '/aws/vendedlogs/nlb/${AWS::StackName}/plain'
+  NlbLogGroupJson:
+    Condition: DeployNLB
+    Value: !Sub '/aws/vendedlogs/nlb/${AWS::StackName}/json'
+  NlbDeliveryIdPlain:
+    Condition: DeployNLB
+    Value: !GetAtt NlbDeliveryPlain.DeliveryId
+  NlbDeliveryIdJson:
+    Condition: DeployNLB
+    Value: !GetAtt NlbDeliveryJson.DeliveryId
