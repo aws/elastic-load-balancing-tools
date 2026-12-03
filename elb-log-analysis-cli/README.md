@@ -24,6 +24,9 @@ Downloaded logs are cached in a temporary directory and reused across report run
 
 Use the "Delete cached log files" option in the main menu to clear the cache.
 
+Cached logs can contain client IP addresses, request URLs and user agents. The cache folders
+are created readable only by your user; delete the cache when you no longer need it.
+
 ## Prerequisites
 
 - Python 3.12+ (Windows 10/11, macOS, or Linux)
@@ -33,6 +36,32 @@ Use the "Delete cached log files" option in the main menu to clear the cache.
   - `s3:ListBucket` and `s3:GetObject` on the logging bucket
   - `sts:GetCallerIdentity` (for CLB log discovery)
   - `logs:DescribeDeliverySources`, `logs:DescribeDeliveries`, `logs:GetDeliveryDestination`, and `logs:FilterLogEvents` (for NLB and ALB CloudWatch Logs delivery)
+
+A minimal policy that covers every log type and source:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ElbLogAnalysisCliReadOnly",
+      "Effect": "Allow",
+      "Action": [
+        "elasticloadbalancing:DescribeLoadBalancers",
+        "elasticloadbalancing:DescribeLoadBalancerAttributes",
+        "sts:GetCallerIdentity",
+        "s3:ListBucket",
+        "s3:GetObject",
+        "logs:DescribeDeliverySources",
+        "logs:DescribeDeliveries",
+        "logs:GetDeliveryDestination",
+        "logs:FilterLogEvents"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+```
 
 ## Setup
 

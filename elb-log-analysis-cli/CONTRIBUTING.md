@@ -345,11 +345,14 @@ aws cloudformation delete-stack --stack-name elb-log-analysis-cli-test --region 
 ## Dependencies
 
 - **Python 3.12+**
-- **boto3** - AWS SDK; used for ELB API calls and for downloading logs from S3 and
+- **boto3** (Apache-2.0) - AWS SDK; used for ELB API calls and for downloading logs from S3 and
   CloudWatch Logs.
-- **pandas** - data analysis; used for aggregation and percentile calculations.
-- **tabulate** - table formatting; used for the consistent `github`-style table output in
+- **pandas** (BSD-3-Clause) - data analysis; used for aggregation and percentile calculations.
+- **tabulate** (MIT) - table formatting; used for the consistent `github`-style table output in
   all reports.
+
+Their own dependencies (botocore, s3transfer, numpy, python-dateutil, urllib3, jmespath,
+six) and the test dependency pytest are also permissively licensed (Apache-2.0, BSD or MIT).
 
 Everything else uses the Python standard library (for example `gzip`, `os`, `datetime`,
 `sys`, `argparse`, `random`). Keep the dependency footprint minimal: do not add new
